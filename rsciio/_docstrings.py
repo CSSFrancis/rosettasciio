@@ -66,6 +66,16 @@ CHUNKS_READ_DOC = """chunks : tuple, int, dict or str, default="auto"
         to the :func:`dask.array.core.normalize_chunks` function.
     """
 
+HIERARCHICAL_CHUNKS_READ_DOC = """chunks : tuple, int, dict, str or None, default="auto"
+        The chunks used when reading the data lazily. With ``"auto"``, every
+        chunk holds whole signals and the navigation axes are filled from the
+        innermost one outwards, in multiples of the chunks stored in the file,
+        up to dask's ``array.chunk-size`` (128 MiB by default); a file with
+        small stored chunks, such as one signal per chunk, is then read with
+        far fewer dask tasks. ``None`` uses the chunks stored in the file.
+        Any other value is passed to :func:`dask.array.from_array`.
+    """
+
 
 SHOW_PROGRESSBAR_DOC = """show_progressbar : bool, default=True
         Whether to show the progressbar or not.

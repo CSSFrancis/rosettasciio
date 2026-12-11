@@ -22,6 +22,7 @@ import sys
 import time
 from pathlib import Path
 
+import dask
 import dask.array as da
 import numpy as np
 import pytest
@@ -45,7 +46,7 @@ from hyperspy.exceptions import (  # noqa: E402
 )
 from hyperspy.misc.test_utils import sanitize_dict as san_dict  # noqa: E402
 
-from rsciio._hierarchical import get_signal_chunks  # noqa: E402
+from rsciio._hierarchical import get_lazy_chunks, get_signal_chunks  # noqa: E402
 
 TEST_DATA_PATH = Path(__file__).parent / "data" / "hspy"
 TEST_NPZ_DATA_PATH = Path(__file__).parent / "data" / "npz"
@@ -1006,7 +1007,7 @@ def test_save_chunks_signal_metadata(tmp_path, file):
     filename = tmp_path / file
     chunks = (5, 5, 10)
     s.save(filename, chunks=chunks)
-    s2 = hs.load(filename, lazy=True)
+    s2 = hs.load(filename, lazy=True, chunks=None)
     assert tuple([c[0] for c in s2.data.chunks]) == chunks
 
 
@@ -1019,18 +1020,18 @@ def test_chunking_saving_lazy(tmp_path, file):
     filename2 = tmp_path / "test_chunking_saving_lazy_chunks_True.hspy"
     filename3 = tmp_path / "test_chunking_saving_lazy_chunks_specified.hspy"
     s.save(filename)
-    s1 = hs.load(filename, lazy=True)
+    s1 = hs.load(filename, lazy=True, chunks=None)
     assert s.data.chunks == s1.data.chunks
 
     # with chunks=True, use h5py chunking
     s.save(filename2, chunks=True)
-    s2 = hs.load(filename2, lazy=True)
+    s2 = hs.load(filename2, lazy=True, chunks=None)
     assert tuple([c[0] for c in s2.data.chunks]) == (7, 25, 25)
 
     # specify chunks
     chunks = (50, 10, 10)
     s.save(filename3, chunks=chunks)
-    s3 = hs.load(filename3, lazy=True)
+    s3 = hs.load(filename3, lazy=True, chunks=None)
     assert tuple([c[0] for c in s3.data.chunks]) == chunks
 
 
@@ -1106,7 +1107,7 @@ def test_chunking_saving_lazy_specify(tmp_path, file):
     chunks = (50, 10, 10)
     s.data = s.data.rechunk([50, 25, 25])
     s.save(filename, chunks=chunks)
-    s1 = hs.load(filename, lazy=True)
+    s1 = hs.load(filename, lazy=True, chunks=None)
     assert tuple([c[0] for c in s1.data.chunks]) == chunks
 
 
@@ -1156,6 +1157,94 @@ def test_get_signal_chunks_small_dataset():
     )
     # The chunks must be smaller or equal that the corresponding sizes
     assert chunks == shape
+
+
+@pytest.mark.parametrize(
+    "shape, dtype, stored, navigate, target, expected",
+    [
+        # One 2D signal per stored chunk: rows of the scan fill first
+        (
+            (512, 512, 256, 256),
+            "u2",
+            (1, 1, 256, 256),
+            (1, 1, 0, 0),
+            "128MiB",
+            (2, 512, 256, 256),
+        ),
+        # Small dataset: everything in one chunk
+        (
+            (256, 256, 16, 16),
+            "u1",
+            (1, 1, 16, 16),
+            (1, 1, 0, 0),
+            "128MiB",
+            (256, 256, 16, 16),
+        ),
+        # The innermost navigation axis alone exceeds the target
+        (
+            (64, 4096, 512, 512),
+            "f4",
+            (1, 1, 512, 512),
+            (1, 1, 0, 0),
+            "128MiB",
+            (1, 128, 512, 512),
+        ),
+        # Signal axes span their full length even when stored split
+        ((4, 4, 16, 16), "u1", (1, 1, 8, 8), (1, 1, 0, 0), "1MiB", (4, 4, 16, 16)),
+        # 1D signals (spectrum image)
+        ((100, 100, 2048), "f4", (1, 1, 2048), (1, 1, 0), "1MiB", (1, 100, 2048)),
+        ((100, 300, 2048), "f4", (1, 1, 2048), (1, 1, 0), "1MiB", (1, 128, 2048)),
+        # Growth is in whole multiples of the stored chunks
+        (
+            (60, 60, 32, 32),
+            "u1",
+            (3, 7, 32, 32),
+            (1, 1, 0, 0),
+            "100KiB",
+            (3, 28, 32, 32),
+        ),
+        # One signal larger than the target: keep the stored chunks
+        (
+            (8, 8, 4096, 4096),
+            "f4",
+            (1, 1, 1024, 4096),
+            (1, 1, 0, 0),
+            "16MiB",
+            (1, 1, 1024, 4096),
+        ),
+        # Unchunked (contiguous) dataset
+        ((10, 10, 32, 32), "u1", None, (1, 1, 0, 0), "128MiB", (10, 10, 32, 32)),
+        # No navigation axis
+        ((32, 32), "u1", (8, 8), (0, 0), "128MiB", (32, 32)),
+    ],
+)
+def test_get_lazy_chunks(shape, dtype, stored, navigate, target, expected):
+    chunks = get_lazy_chunks(shape, dtype, stored, navigate, target_size=target)
+    assert chunks == expected
+
+
+@zspy_marker
+@pytest.mark.parametrize("chunks", ("auto", None, (2, 3, 8, 8)))
+def test_lazy_load_chunks(tmp_path, file, chunks):
+    # One signal per stored chunk, as a camera writes a 4D-STEM scan
+    s = hs.signals.Signal2D(np.arange(6 * 5 * 8 * 8, dtype="u2").reshape(6, 5, 8, 8))
+    filename = tmp_path / file
+    s.save(filename, chunks=(1, 1, 8, 8))
+    s2 = hs.load(filename, lazy=True, chunks=chunks)
+    expected = {"auto": (6, 5, 8, 8), None: (1, 1, 8, 8)}.get(chunks, chunks)
+    assert tuple(c[0] for c in s2.data.chunks) == expected
+    np.testing.assert_array_equal(s2.data.compute(), s.data)
+
+
+@zspy_marker
+def test_lazy_load_chunks_innermost_first(tmp_path, file):
+    s = hs.signals.Signal2D(np.zeros((6, 5, 64, 64), dtype="f4"))
+    filename = tmp_path / file
+    s.save(filename, chunks=(1, 1, 64, 64))
+    # Room for two scan rows (2 * 5 signals of 16 KiB) and a bit, not three
+    with dask.config.set({"array.chunk-size": "200KiB"}):
+        s2 = hs.load(filename, lazy=True)
+    assert tuple(c[0] for c in s2.data.chunks) == (2, 5, 64, 64)
 
 
 @zspy_marker

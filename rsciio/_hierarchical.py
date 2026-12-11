@@ -157,6 +157,80 @@ def get_signal_chunks(shape, dtype, signal_axes=None, target_size=1e6):
         return tuple(int(x) for x in chunks)
 
 
+def get_lazy_chunks(shape, dtype, stored_chunks, navigate, target_size=None):
+    """
+    Calculate the dask chunks used to read a stored dataset lazily.
+
+    Every signal axis spans its full length, so that each dask chunk holds
+    whole signals. Navigation axes are then grown from the innermost (the
+    one next to the signal axes) outwards, in whole multiples of the stored
+    chunks: an axis grows only once every axis inside it spans its full
+    length. A dask chunk therefore covers a contiguous run of stored chunks
+    and never splits one, so no stored chunk is read or decompressed twice.
+
+    Parameters
+    ----------
+    shape : tuple of int
+        The shape of the dataset.
+    dtype : {dtype, str}
+        The numpy dtype of the dataset.
+    stored_chunks : tuple of int or None
+        The chunks of the dataset in the file; ``None`` for a contiguous
+        (unchunked) dataset.
+    navigate : iterable of bool
+        For each axis, whether it is a navigation axis.
+    target_size : int, str or None
+        The largest size of a dask chunk, in bytes or as a string such as
+        ``"128MiB"``. If ``None``, dask's ``array.chunk-size`` setting is used.
+
+    Returns
+    -------
+    tuple of int
+        The size of the chunks along each axis.
+    """
+    import dask
+    from dask.utils import parse_bytes
+
+    shape = tuple(int(n) for n in shape)
+    navigate = tuple(bool(n) for n in navigate)
+    if stored_chunks is None:
+        stored_chunks = shape
+    stored = tuple(max(1, min(int(c), n)) for c, n in zip(stored_chunks, shape))
+    if target_size is None:
+        target_size = dask.config.get("array.chunk-size")
+    if isinstance(target_size, str):
+        target_size = parse_bytes(target_size)
+    itemsize = np.dtype(dtype).itemsize
+
+    chunks = [n if not nav else c for c, n, nav in zip(stored, shape, navigate)]
+    if 0 in shape or np.prod(chunks) * itemsize > target_size:
+        # A single signal is already larger than a chunk should be: keep the
+        # stored chunking, which splits the signal the way the writer chose.
+        return stored
+
+    for axis in reversed([i for i, nav in enumerate(navigate) if nav]):
+        rest = np.prod([c for i, c in enumerate(chunks) if i != axis]) * itemsize
+        multiple = int(target_size // (rest * stored[axis]))
+        chunks[axis] = min(shape[axis], max(1, multiple) * stored[axis])
+        if chunks[axis] < shape[axis]:
+            break
+    return tuple(int(c) for c in chunks)
+
+
+def _lazy_array(data, axes, chunks):
+    """Wrap a stored dataset in a dask array, see :func:`get_lazy_chunks`."""
+    import dask.array as da
+
+    stored = getattr(data, "chunks", None)
+    if chunks is None:
+        chunks = stored if stored is not None else "auto"
+    elif isinstance(chunks, str) and chunks == "auto":
+        navigate = [axis.get("navigate", False) for axis in axes]
+        if len(navigate) == len(data.shape):
+            chunks = get_lazy_chunks(data.shape, data.dtype, stored, navigate)
+    return da.from_array(data, chunks=chunks)
+
+
 class HierarchicalReader:
     """A generic Reader class for reading data from hierarchical file types."""
 
@@ -205,7 +279,7 @@ class HierarchicalReader:
 
         return Version(version)
 
-    def read(self, lazy):
+    def read(self, lazy, chunks="auto"):
         """
         Read all data, metadata, models.
 
@@ -213,6 +287,8 @@ class HierarchicalReader:
         ----------
         lazy : bool
             Return data as lazy signal.
+        chunks : tuple, int, dict, str or None, default="auto"
+            The dask chunks of lazy data, see :meth:`group2signaldict`.
 
         Raises
         ------
@@ -256,7 +332,7 @@ class HierarchicalReader:
             # Parse the file
             for experiment in experiments:
                 exg = self.file["Experiments"][experiment]
-                exp = self.group2signaldict(exg, lazy)
+                exp = self.group2signaldict(exg, lazy, chunks=chunks)
                 # assign correct models, if found:
                 _tmp = {}
                 for key, _dict in reversed(models_with_signals):
@@ -308,7 +384,7 @@ class HierarchicalReader:
             )
         return data
 
-    def group2signaldict(self, group, lazy=False):
+    def group2signaldict(self, group, lazy=False, chunks="auto"):
         """
         Reads a h5py/zarr group and returns a signal dictionary.
 
@@ -318,6 +394,10 @@ class HierarchicalReader:
             A group following hspy specification.
         lazy : bool, optional
             Return the data as dask array. The default is False.
+        chunks : tuple, int, dict, str or None, optional
+            The dask chunks of lazy data. ``"auto"`` (the default) uses
+            :func:`get_lazy_chunks`, ``None`` the chunks stored in the file;
+            anything else is passed to :func:`dask.array.from_array`.
 
         Raises
         ------
@@ -354,17 +434,6 @@ class HierarchicalReader:
             exp["package_version"] = ""
 
         data = self._read_array(group, "data")
-        if lazy:
-            if not is_dask_array(data):
-                import dask.array as da
-
-                data = da.from_array(data, chunks=data.chunks)
-            exp["attributes"]["_lazy"] = True
-        else:
-            if is_dask_array(data):
-                data = data.compute()
-            data = np.asanyarray(data)
-            exp["attributes"]["_lazy"] = False
         exp["data"] = data
         axes = []
         for i in range(len(exp["data"].shape)):
@@ -394,6 +463,19 @@ class HierarchicalReader:
             except KeyError:
                 raise IOError(not_valid_format)
         exp["axes"] = axes
+
+        # The axes tell which dimensions navigate, which the dask chunking of
+        # lazy data depends on (see get_lazy_chunks)
+        if lazy:
+            if not is_dask_array(data):
+                data = _lazy_array(data, axes, chunks)
+            exp["attributes"]["_lazy"] = True
+        else:
+            if is_dask_array(data):
+                data = data.compute()
+            data = np.asanyarray(data)
+            exp["attributes"]["_lazy"] = False
+        exp["data"] = data
         if "learning_results" in group.keys():
             exp["attributes"]["learning_results"] = self._group2dict(
                 group["learning_results"], lazy=lazy

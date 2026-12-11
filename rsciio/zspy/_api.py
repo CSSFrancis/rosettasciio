@@ -29,6 +29,7 @@ from zarr.n5 import compressor_config_to_zarr
 from rsciio._docstrings import (
     CHUNKS_DOC,
     FILENAME_DOC,
+    HIERARCHICAL_CHUNKS_READ_DOC,
     LAZY_DOC,
     RETURNS_DOC,
     SHOW_PROGRESSBAR_DOC,
@@ -701,13 +702,14 @@ def _validate_zspy_codecs(store, path=None):
             _decode_array_metadata(item["raw"], item["path"])
 
 
-def file_reader(filename, lazy=False, **kwds):
+def file_reader(filename, lazy=False, chunks="auto", **kwds):
     """
     Read data from zspy files saved with the HyperSpy zarr format
     specification.
 
     Parameters
     ----------
+    %s
     %s
     %s
     **kwds : dict, optional
@@ -736,7 +738,7 @@ def file_reader(filename, lazy=False, **kwds):
         store = _normalize_zspy_store(filename, kwds["mode"], storage_options)
         _validate_zspy_codecs(store, kwds.get("path"))
         f = zarr.open(store, **kwds)
-        to_return = ZspyReader(f).read(lazy=lazy)
+        to_return = ZspyReader(f).read(lazy=lazy, chunks=chunks)
         completed = True
     except Exception:
         _logger.error(
@@ -754,4 +756,9 @@ def file_reader(filename, lazy=False, **kwds):
     return to_return
 
 
-file_reader.__doc__ %= (FILENAME_DOC, LAZY_DOC, RETURNS_DOC)
+file_reader.__doc__ %= (
+    FILENAME_DOC,
+    LAZY_DOC,
+    HIERARCHICAL_CHUNKS_READ_DOC,
+    RETURNS_DOC,
+)

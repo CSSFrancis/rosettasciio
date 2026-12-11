@@ -30,6 +30,7 @@ from rsciio._docstrings import (
     COMPRESSION_HDF5_DOC,
     COMPRESSION_HDF5_NOTES_DOC,
     FILENAME_DOC,
+    HIERARCHICAL_CHUNKS_READ_DOC,
     LAZY_DOC,
     RETURNS_DOC,
     SHOW_PROGRESSBAR_DOC,
@@ -160,13 +161,14 @@ class HyperspyWriter(HierarchicalWriter):
         return dset
 
 
-def file_reader(filename, lazy=False, **kwds):
+def file_reader(filename, lazy=False, chunks="auto", **kwds):
     """
     Read data from hdf5-files saved with the HyperSpy hdf5-format
     specification (``.hspy``).
 
     Parameters
     ----------
+    %s
     %s
     %s
     **kwds : dict, optional
@@ -186,7 +188,7 @@ def file_reader(filename, lazy=False, **kwds):
     reader = HyperspyReader(f)
     # Use try, except, finally to close file when an error is raised
     try:
-        exp_dict_list = reader.read(lazy=lazy)
+        exp_dict_list = reader.read(lazy=lazy, chunks=chunks)
     except BaseException as err:
         if lazy:
             # in the finally block, the file is closed only when lazy=False,
@@ -203,7 +205,12 @@ def file_reader(filename, lazy=False, **kwds):
     return exp_dict_list
 
 
-file_reader.__doc__ %= (FILENAME_DOC, LAZY_DOC, RETURNS_DOC)
+file_reader.__doc__ %= (
+    FILENAME_DOC,
+    LAZY_DOC,
+    HIERARCHICAL_CHUNKS_READ_DOC,
+    RETURNS_DOC,
+)
 
 
 def file_writer(
